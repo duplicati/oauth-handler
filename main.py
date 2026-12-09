@@ -924,10 +924,8 @@ def refresh_handle_v2(inputfragment):
         if "redirect-uri" in service:
             request_params['redirect_uri'] = service['redirect-uri']
 
-        data = urllib.parse.urlencode(request_params)
-
         try:
-            req = requests.post(url, data=data, timeout=20)
+            req = requests.post(url, data=request_params, timeout=20)
             req.raise_for_status()
             content = req.content
         except requests.HTTPError as err:
