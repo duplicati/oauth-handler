@@ -25,9 +25,9 @@ class StateToken(ndb.Model):
     # Not used anymore, kept so existing entries can be loaded
     fetchtoken = ndb.StringProperty(required=False)
     version = ndb.IntegerProperty(required=False)
-    opener = ndb.StringProperty(required=False, indexed=False)
+    opener = ndb.TextProperty(required=False)
     # Random value that is only given to the browser that started the login
-    browser_nonce = ndb.StringProperty(required=False, indexed=False)
+    browser_nonce = ndb.TextProperty(required=False)
 
 
 @ndb.transactional()
