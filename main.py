@@ -3,18 +3,21 @@
 import base64
 import datetime
 import hashlib
+import hmac
 import json
 import logging
 import google.cloud.logging
 import random
+import re
 import requests
+import secrets
 import urllib.parse
 
 import dbmodel
 # TODO google.cloud.datastore is the new way to access datastore in App Engine. However, cloud ndb should still be supported, and is the replacement to app engine ndb.
 from google.cloud import ndb
 from google.appengine.api import wrap_wsgi_app, memcache
-from flask import Flask, request, redirect, jsonify, render_template
+from flask import Flask, after_this_request, g, request, redirect, jsonify, render_template
 import password_generator
 import settings
 import simplecrypt
@@ -33,6 +36,198 @@ def ndb_wsgi_middleware(wsgi_app):
     return middleware
 
 app.wsgi_app = ndb_wsgi_middleware(app.wsgi_app)
+
+# The lifetime of the state token, and of the cookie that goes with it
+STATE_LIFETIME_SECONDS = 5 * 60
+
+# The amount of time the state remains valid after the callback has been received
+COMPLETED_STATE_LIFETIME_SECONDS = 60
+
+# Marks a login request that has already been redirected to the host of the callback
+CANONICAL_HOST_PARAM = 'canonical'
+
+HEX_TOKEN_RE = re.compile(r'^[0-9a-f]{1,64}$')
+
+# The name of the query and form value that carries the opener origin from the index page
+OPENER_ORIGIN_PARAM = 'origin'
+
+
+@app.before_request
+def create_csp_nonce():
+    g.csp_nonce = secrets.token_urlsafe(16)
+
+
+@app.context_processor
+def inject_template_globals():
+    return {'csp_nonce': g.get('csp_nonce', '')}
+
+
+@app.after_request
+def add_security_headers(response):
+    nonce = g.get('csp_nonce', '')
+    response.headers.setdefault('Content-Security-Policy', '; '.join([
+        "default-src 'none'",
+        f"script-src 'nonce-{nonce}'",
+        "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'",
+        "font-src https://cdn.jsdelivr.net",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'"
+    ]))
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    response.headers.setdefault('Cache-Control', 'no-store')
+    if not settings.TESTING:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
+    return response
+
+
+def new_random_id():
+    """Returns a 128 bit random hex string from the system CSPRNG"""
+    return secrets.token_hex(16)
+
+
+def constant_time_equals(a, b):
+    if a is None or b is None:
+        return False
+    return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
+
+
+def single_line(text):
+    return text.replace('\n', '').replace('\r', '')
+
+
+def response_leaks_secret(service, text):
+    secret = service.get('client-secret')
+    return 'secret' in text.lower() or (secret is not None and secret in text)
+
+
+def refresh_cache_key(keyid, password):
+    return '/refresh?id=' + keyid + '&h=' + hashlib.sha256(password.encode('utf-8')).hexdigest()
+
+
+def is_rate_limited(ratelimiturl):
+    """Counts the request and returns True if the hourly limit is exceeded"""
+    memcache.add(key=ratelimiturl, value=0, time=60 * 60)
+    count = memcache.incr(ratelimiturl)
+    return count is not None and count > settings.RATE_LIMIT
+
+
+def is_cron_request():
+    # App Engine strips this header from all external requests
+    return settings.TESTING or request.headers.get('X-Appengine-Cron') == 'true'
+
+
+def normalize_origin(value):
+    """
+    Reduces a url to its origin, in the form the browser uses for it.
+    Returns None if the value is not a http origin, or is this server.
+    """
+    if value is None or value.strip() == '' or len(value) > 2048:
+        return None
+
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        if parsed.scheme not in ('http', 'https'):
+            return None
+        if parsed.username is not None or parsed.password is not None or not parsed.hostname:
+            return None
+
+        host = parsed.hostname
+        if ':' in host:
+            # IPv6 addresses keep the brackets in an origin
+            host = '[' + host + ']'
+        else:
+            host = host.encode('idna').decode('ascii')
+
+        port = parsed.port
+        if port is not None and port == {'http': 80, 'https': 443}[parsed.scheme]:
+            port = None
+    except (ValueError, UnicodeError):
+        return None
+
+    authority = (host if port is None else f'{host}:{port}').lower()
+    if not re.match(r'^[a-z0-9._\-\[\]:]+$', authority):
+        return None
+
+    # Pages on this server are not an opener
+    if authority == (request.host or '').lower() or authority == settings.APP_DOMAIN.lower():
+        return None
+
+    return parsed.scheme + '://' + authority
+
+
+def get_opener_origin():
+    """
+    Finds the origin of the page that opened the login.
+    The AuthID is only sent to that origin, and only after the user has confirmed it.
+
+    The origin is not trusted for anything but being the target of the message with the AuthID.
+    The browser only delivers the message if the window that opened the login really has that origin,
+    so a made-up origin does not give access to the AuthID.
+    """
+    # The index page passes the origin on, as its own links have this server as the referrer
+    carried = request.form.get(OPENER_ORIGIN_PARAM) if request.method == 'POST' else request.args.get(OPENER_ORIGIN_PARAM)
+
+    return normalize_origin(carried) or normalize_origin(request.headers.get('Referer'))
+
+
+def build_link(path, provider_id, opener, tokenversion=None):
+    params = [('id', provider_id)]
+    if opener is not None:
+        params.append((OPENER_ORIGIN_PARAM, opener))
+    if tokenversion is not None:
+        params.append(('tokenversion', str(tokenversion)))
+    return path + '?' + urllib.parse.urlencode(params)
+
+
+def state_cookie_name(statekey):
+    """
+    Gets the name of the cookie that ties a state to the browser that started the login.
+    The state key is part of the name, so several logins can run in the same browser.
+    """
+    return 'oauth-state-' + statekey
+
+
+def set_state_cookie(response, service, statekey, nonce, max_age):
+    response.set_cookie(
+        state_cookie_name(statekey), nonce, max_age=max_age, httponly=True,
+        # The cookie is read on the callback, so it follows the scheme of the callback
+        secure=service['redirect-uri'].lower().startswith('https://'),
+        # Lax is required, as the callback is a navigation from the provider
+        samesite='Lax',
+        path=state_cookie_path(service))
+    return response
+
+
+def state_cookie_path(service):
+    """The state cookie is only sent to the login callback"""
+    return urllib.parse.urlsplit(service['redirect-uri']).path or '/'
+
+
+def canonical_login_redirect(service, provider, tokenversion, opener):
+    """
+    The state cookie is bound to the host that sets it, and the provider returns to the host of the callback.
+    If the login is started on another host name, it is moved to the host of the callback,
+    as the cookie would otherwise not be sent with the callback.
+    Returns None if the request is already on the host of the callback.
+    """
+    callback = urllib.parse.urlsplit(service['redirect-uri'])
+    if not callback.netloc or callback.netloc.lower() == (request.host or '').lower():
+        return None
+
+    # Guard against a redirect loop, if the host name is rewritten before it gets here
+    if request.args.get(CANONICAL_HOST_PARAM) is not None:
+        logging.warning('Login on host "%s" does not match the callback host "%s"', request.host, callback.netloc)
+        return None
+
+    link = build_link('/login', provider['id'], opener, tokenversion)
+    link += '&' + urllib.parse.urlencode([(CANONICAL_HOST_PARAM, '1')])
+    return redirect(callback.scheme + '://' + callback.netloc + link)
+
 
 def find_provider_and_service(id):
     providers = [n for n in settings.SERVICES if n['id'] == id]
@@ -80,7 +275,7 @@ def create_authtoken(provider_id, token):
 
     # Find a random un-used user ID, and store the encrypted data
     while entry is None:
-        keyid = '%030x' % random.randrange(16 ** 32)
+        keyid = new_random_id()
         entry = dbmodel.insert_new_authtoken(keyid, user_id, b64_cipher, expires, provider_id)
 
     # Return the keyid and authid
@@ -93,13 +288,23 @@ def redirect_to_login():
 
     try:
         provider, service = find_provider_and_service(request.args.get('id', None))
+        tokenversion = request.args.get('tokenversion', None)
+        opener = get_opener_origin()
+
+        canonical = canonical_login_redirect(service, provider, tokenversion, opener)
+        if canonical is not None:
+            return canonical
+
+        # The nonce is only given to this browser, so the callback can check
+        # that the login is completed in the browser that started it
+        nonce = secrets.token_hex(32)
 
         # Find a random un-used state token
         stateentry = None
         while stateentry is None:
-            statetoken = '%030x' % random.randrange(16 ** 32)
-            stateentry = dbmodel.insert_new_statetoken(statetoken, provider['id'], request.args.get('token', None),
-                                                    request.args.get('tokenversion', None))
+            statetoken = new_random_id()
+            stateentry = dbmodel.insert_new_statetoken(statetoken, provider['id'], tokenversion, opener, nonce,
+                                                    STATE_LIFETIME_SECONDS)
 
         link = service['login-url']
         link += '?client_id=' + service['client-id']
@@ -110,13 +315,22 @@ def redirect_to_login():
             link += '&' + provider['extraurl']
         link += '&redirect_uri=' + service['redirect-uri']
 
-        return redirect(link)
+        return set_state_cookie(redirect(link), service, statetoken, nonce, STATE_LIFETIME_SECONDS)
 
     except:
         logging.exception('handler error')
         response = jsonify({'error': 'Server error'})
         response.status_code = 500
         return response
+
+
+@app.route('/fetch', methods=['GET'])
+@app.route('/token-state', methods=['GET'])
+def removed_endpoint():
+    """The fetch token endpoints are removed, older clients get an error instead of the index page"""
+    response = jsonify({'error': 'This endpoint has been removed'})
+    response.status_code = 410
+    return response
 
 
 @app.route('/', defaults={'path':''}, methods=['GET'])
@@ -127,15 +341,6 @@ def index(path):
     if path != '':
         logging.warning(f'Received unhandled path request: "{path}"')
 
-    # If the request contains a token,
-    #  register this with a limited lifetime
-    #  so the caller can grab the authid automatically
-    token = request.args.get('token', None)
-    if token is not None:
-        dbmodel.create_fetch_token(token)
-        if settings.TESTING:
-            logging.info('Created redir with token %s', token)
-
     filtertype = request.args.get('type', None)
 
     tokenversion = settings.DEFAULT_TOKEN_VERSION
@@ -145,6 +350,9 @@ def index(path):
             tokenversion = int(request.args.get('tokenversion'))
     except:
         pass
+
+    # The links are on this server, so the origin of the page that opened it is passed on
+    opener = get_opener_origin()
 
     templateitems = []
     for n in settings.SERVICES:
@@ -163,14 +371,9 @@ def index(path):
 
         link = ''
         if 'cli-token' in service and service['cli-token']:
-            link = '/cli-token?id=' + n['id']
+            link = build_link('/cli-token', n['id'], opener)
         else:
-            link = '/login?id=' + n['id']
-            if token is not None:
-                link += '&token=' + token
-
-            if tokenversion is not None:
-                link += '&tokenversion=' + str(tokenversion)
+            link = build_link('/login', n['id'], opener, tokenversion)
 
         notes = ''
         if 'notes' in n:
@@ -190,7 +393,6 @@ def index(path):
         })
 
     return render_template('index.html',
-        redir=request.args.get('redirect', None),
         appname=settings.APP_NAME,
         longappname=settings.SERVICE_DISPLAYNAME,
         providers=templateitems,
@@ -218,6 +420,9 @@ def login():
         if state is None or code is None:
             raise Exception('Response is missing state or code')
 
+        if not HEX_TOKEN_RE.match(state):
+            raise Exception('Invalid state')
+
         statetoken = ndb.Key(dbmodel.StateToken, state).get()
         if statetoken is None:
             raise Exception('No such state found')
@@ -227,11 +432,24 @@ def login():
 
         provider, service = find_provider_and_service(statetoken.service)
 
+        # The login must be completed in the browser that started it,
+        # otherwise a state created by someone else could be used to receive the AuthID
+        nonce = request.cookies.get(state_cookie_name(state))
+        expected_nonce = getattr(statetoken, 'browser_nonce', None)
+        if not nonce or not expected_nonce or not constant_time_equals(nonce, expected_nonce):
+            raise Exception('The login was not started in this browser, or cookies are blocked')
+
+        # The callback has been received, so the state and its cookie are only kept for a short while
+        statetoken.expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=COMPLETED_STATE_LIFETIME_SECONDS)
+        statetoken.put()
+
+        @after_this_request
+        def shorten_state_cookie(response):
+            return set_state_cookie(response, service, state, nonce, COMPLETED_STATE_LIFETIME_SECONDS)
+
         display = provider['display']
 
         redir_uri = service['redirect-uri']
-        if request.args.get('token') is not None:
-            redir_uri += request.args.get('token')
 
         if settings.TESTING:
             logging.info('Got log-in with url %s', redir_uri)
@@ -243,7 +461,7 @@ def login():
         request_params = {
             'client_id': service['client-id'],
             'redirect_uri': redir_uri,
-            'client_secret': service['client-secret'],
+            'client_secret': service.get('client-secret'),
             'state': state,
             'code': code,
             'grant_type': 'authorization_code'
@@ -273,10 +491,10 @@ def login():
             logging.error(f'PROVIDER: {display}, {url}')
             logging.error(f'ERR-CODE: {err.response.status_code}')
             logging.error(f'ERR-BODY: {err.response.text}')
-            if 'secret' in err.response.text.lower() or service['client-secret'] in err.response.text:
+            if response_leaks_secret(service, err.response.text):
                 raise err
             err_response = jsonify({'error': f'Request error: {err.response.text} (code: {err.response.status_code})'})
-            err_response.headers['X-Reason'] = f'Authentication provider for {display} gave error: {err.response.text.replace('\n', '').replace('\r', '')}'
+            err_response.headers['X-Reason'] = f'Authentication provider for {display} gave error: {single_line(err.response.text)}'
             err_response.status_code = 500
             return err_response
 
@@ -289,15 +507,13 @@ def login():
         # If this is a service that does not use refresh tokens,
         # we just return the access token to the caller
         if 'no-refresh-tokens' in service and service['no-refresh-tokens']:
-            dbmodel.update_fetch_token(statetoken.fetchtoken, resp['access_token'])
-
             # Report results to the user
             template_values = {
                 'service': display,
                 'appname': settings.APP_NAME,
                 'longappname': settings.SERVICE_DISPLAYNAME,
                 'authid': resp['access_token'],
-                'fetchtoken': statetoken.fetchtoken
+                'opener': getattr(statetoken, 'opener', None)
             }
 
             statetoken.key.delete()
@@ -313,8 +529,7 @@ def login():
                     'service': display,
                     'authid': f'Server error, you must de-authorize {settings.APP_NAME}',
                     'showdeauthlink': 'true',
-                    'deauthlink': provider['deauthlink'],
-                    'fetchtoken': ''
+                    'deauthlink': provider['deauthlink']
                 }
 
                 statetoken.key.delete()
@@ -329,15 +544,13 @@ def login():
         # and they have no stored state on the server
         if statetoken.version == 2:
             authid = 'v2:' + statetoken.service + ':' + resp['refresh_token']
-            dbmodel.update_fetch_token(statetoken.fetchtoken, authid)
-
             # Report results to the user
             template_values = {
                 'service': display,
                 'appname': settings.APP_NAME,
                 'longappname': settings.SERVICE_DISPLAYNAME,
                 'authid': authid,
-                'fetchtoken': statetoken.fetchtoken
+                'opener': getattr(statetoken, 'opener', None)
             }
 
             statetoken.key.delete()
@@ -348,18 +561,13 @@ def login():
         # Return the id and password to the user
         keyid, authid = create_authtoken(provider['id'], resp)
 
-        fetchtoken = statetoken.fetchtoken
-
-        # If this was part of a polling request, signal completion
-        dbmodel.update_fetch_token(fetchtoken, authid)
-
         # Report results to the user
         template_values = {
             'service': display,
             'appname': settings.APP_NAME,
             'longappname': settings.SERVICE_DISPLAYNAME,
             'authid': authid,
-            'fetchtoken': fetchtoken
+            'opener': getattr(statetoken, 'opener', None)
         }
 
         statetoken.key.delete()
@@ -380,8 +588,7 @@ def login():
             'service': display,
             'appname': settings.APP_NAME,
             'longappname': settings.SERVICE_DISPLAYNAME,
-            'authid': 'Server error, close window and try again',
-            'fetchtoken': ''
+            'authid': 'Server error, close window and try again'
         }
 
         return render_template('logged-in.html', **template_values)
@@ -397,7 +604,8 @@ def cli_token():
         'service': provider['display'],
         'appname': settings.APP_NAME,
         'longappname': settings.SERVICE_DISPLAYNAME,
-        'id': provider['id']
+        'id': provider['id'],
+        'opener': get_opener_origin()
     }
 
     return render_template('cli-token.html', **template_values)
@@ -441,7 +649,8 @@ def cli_token_login():
         except requests.HTTPError as err:
             if err.response.status_code == 401:
                 error = 'Error: CLI token could not be authorized, create a new and try again'
-            logging.warning(f'HTTP error {err.response.status_code} on url {url} with data {data}')
+            # Do not log the request data, it contains the user's credentials
+            logging.warning(f'HTTP error {err.response.status_code} on url {url}')
             logging.warning(f'The following content was returned: {err.response.content}')
             raise err
 
@@ -449,18 +658,13 @@ def cli_token_login():
 
         keyid, authid = create_authtoken(id, resp)
 
-        fetchtoken = dbmodel.create_fetch_token(resp['id_token'])
-
-        # If this was part of a polling request, signal completion
-        dbmodel.update_fetch_token(fetchtoken, authid)
-
         # Report results to the user
         template_values = {
             'service': display,
             'appname': settings.APP_NAME,
             'longappname': settings.SERVICE_DISPLAYNAME,
             'authid': authid,
-            'fetchtoken': fetchtoken
+            'opener': get_opener_origin()
         }
 
         logging.info('Created new authid %s for service %s', keyid, id)
@@ -474,74 +678,10 @@ def cli_token_login():
             'service': display,
             'appname': settings.APP_NAME,
             'longappname': settings.SERVICE_DISPLAYNAME,
-            'authid': error,
-            'fetchtoken': ''
+            'authid': error
         }
 
         return render_template('logged-in.html', **template_values)
-
-
-@app.route('/fetch', methods=['GET'])
-def fetch():
-    """Handler that returns the authid associated with a token"""
-
-    try:
-        fetchtoken = request.args.get('token')
-
-        # self.headers.add('Access-Control-Allow-Origin', '*')
-
-        if fetchtoken is None or fetchtoken == '':
-            return jsonify({'error': 'Missing token'})
-
-        entry = ndb.Key(dbmodel.FetchToken, fetchtoken).get()
-        if entry is None:
-            return jsonify({'error': 'No such entry'})
-
-        if entry.expires < datetime.datetime.now(datetime.timezone.utc):
-            return jsonify({'error': 'No such entry'})
-
-        if entry.authid is None or entry.authid == '':
-            return jsonify({'wait': 'Not ready'})
-
-        entry.fetched = True
-        entry.put()
-
-        return jsonify({'authid': entry.authid})
-    except:
-        logging.exception('handler error')
-        response = jsonify({'error': 'Server error'})
-        response.status_code = 500
-        return response
-
-
-@app.route('/token-state', methods=['GET'])
-def token_state():
-    """Handler to query the state of an active token"""
-
-    try:
-        fetchtoken = request.args.get('token')
-
-        if fetchtoken is None or fetchtoken == '':
-            return jsonify({'error': 'Missing token'})
-
-        entry = ndb.Key(dbmodel.FetchToken, fetchtoken).get()
-        if entry is None:
-            return jsonify({'error': 'No such entry'})
-
-        if entry.expires < datetime.datetime.now(datetime.timezone.utc):
-            return jsonify({'error': 'No such entry'})
-
-        if entry.authid is None or entry.authid == '':
-            return jsonify({'wait': 'Not ready'})
-
-        return jsonify({'success': entry.fetched})
-    except:
-        logging.exception('handler error')
-
-        response = jsonify({'error': 'Server error'})
-        response.status_code = 500
-
-        return response
 
 
 @app.route('/refresh', methods=['GET', 'POST'])
@@ -552,7 +692,8 @@ def refresh_handler():
     refresh token, and then requesting a new access
     token
     """
-    authid = request.args.get('authid') if request.method == 'GET' else request.form.get('authid')
+    # The authid is never read from the query string, as that ends up in request logs
+    authid = request.form.get('authid') if request.method == 'POST' else None
 
     if authid is None or authid == '':
         authid = request.headers.get('X-AuthID')
@@ -560,6 +701,14 @@ def refresh_handler():
     servicetype = 'Unknown'
 
     try:
+        if (authid is None or authid == '') and request.args.get('authid'):
+            reason = 'The authid must be sent in the X-AuthID header or a POST body, not in the query string'
+            logging.info('Rejected authid in query string')
+            response = jsonify({'error': reason})
+            response.headers['X-Reason'] = reason
+            response.status_code = 400
+            return response
+
         if authid is None or authid == '':
             logging.info('No authid in query')
             response = jsonify({'error': 'No authid in query'})
@@ -591,21 +740,14 @@ def refresh_handler():
 
         if settings.RATE_LIMIT > 0:
 
-            ratelimiturl = '/ratelimit?id=' + keyid + '&adr=' + request.remote_addr
-            ratelimit = memcache.get(ratelimiturl)
-
-            if ratelimit is None:
-                memcache.add(key=ratelimiturl, value=1, time=60 * 60)
-            elif ratelimit > settings.RATE_LIMIT:
+            if is_rate_limited('/ratelimit?id=' + keyid + '&adr=' + request.remote_addr):
                 logging.info('Rate limit response to: %s', keyid)
                 response = jsonify({'error': 'Too many requests for this key, wait 60 minutes'})
                 response.headers['X-Reason'] = 'Too many requests for this key, wait 60 minutes'
                 response.status_code = 503
                 return response
-            else:
-                memcache.incr(ratelimiturl)
 
-        cacheurl = '/refresh?id=' + keyid + '&h=' + hashlib.sha256(password.encode('utf-8')).hexdigest()
+        cacheurl = refresh_cache_key(keyid, password)
 
         cached_res = memcache.get(cacheurl)
         if cached_res is not None and type(cached_res) != type(''):
@@ -677,10 +819,10 @@ def refresh_handler():
             logging.error(f'PROVIDER: {servicetype}, {url}')
             logging.error(f'ERR-CODE: {err.response.status_code}')
             logging.error(f'ERR-BODY: {err.response.text}')
-            if 'secret' in err.response.text.lower() or (('client-secret' in service) and (service['client-secret'] in err.response.text)):
+            if response_leaks_secret(service, err.response.text):
                 raise err
             err_response = jsonify({'error': f'Request error: {err.response.text} (code: {err.response.status_code})'})
-            err_response.headers['X-Reason'] = f'Authentication provider for {servicetype} gave error: {err.response.text.replace('\n', '').replace('\r', '')}'
+            err_response.headers['X-Reason'] = f'Authentication provider for {servicetype} gave error: {single_line(err.response.text)}'
             err_response.status_code = 500
             return err_response
 
@@ -718,6 +860,7 @@ def refresh_handler():
         response = jsonify({'error': 'Server error'})
         response.headers['X-Reason'] = 'Server error'
         response.status_code = 500
+        return response
 
 
 def refresh_handle_v2(inputfragment):
@@ -747,19 +890,12 @@ def refresh_handle_v2(inputfragment):
 
         if settings.RATE_LIMIT > 0:
 
-            ratelimiturl = '/ratelimit?id=' + tokenhash + '&adr=' + request.remote_addr
-            ratelimit = memcache.get(ratelimiturl)
-
-            if ratelimit is None:
-                memcache.add(key=ratelimiturl, value=1, time=60 * 60)
-            elif ratelimit > settings.RATE_LIMIT:
+            if is_rate_limited('/ratelimit?id=' + tokenhash + '&adr=' + request.remote_addr):
                 logging.info('Rate limit response to: %s', tokenhash)
                 response = jsonify({'error': 'Too many requests for this key, wait 60 minutes'})
                 response.headers['X-Reason'] = 'Too many requests for this key, wait 60 minutes'
                 response.status_code = 503
                 return response
-            else:
-                memcache.incr(ratelimiturl)
 
         cacheurl = '/v2/refresh?id=' + tokenhash
 
@@ -798,10 +934,10 @@ def refresh_handle_v2(inputfragment):
             logging.error(f'PROVIDER: {servicetype}, {url}')
             logging.error(f'ERR-CODE: {err.response.status_code}')
             logging.error(f'ERR-BODY: {err.response.text}')
-            if 'secret' in err.response.text.lower() or service['client-secret'] in err.response.text:
+            if response_leaks_secret(service, err.response.text):
                 raise err
             err_response = jsonify({'error': f'Request error: {err.response.text} (code: {err.response.status_code})'})
-            err_response.headers['X-Reason'] = f'Authentication provider for {servicetype} gave error: {err.response.text.replace('\n', '').replace('\r', '')}'
+            err_response.headers['X-Reason'] = f'Authentication provider for {servicetype} gave error: {single_line(err.response.text)}'
             err_response.status_code = 500
             return err_response
 
@@ -830,6 +966,7 @@ def refresh_handle_v2(inputfragment):
         response = jsonify({'error': 'Server error'})
         response.headers['X-Reason'] = 'Server error'
         response.status_code = 500
+        return response
 
 
 @app.route('/revoke', methods=['GET'])
@@ -885,7 +1022,12 @@ def revoked_do_revoke():
             return 'Error: Invalid authid password'
 
         entry.key.delete()
-        return "Token revoked"
+
+        # Stop serving the cached access token for this authid
+        memcache.delete(refresh_cache_key(keyid, password))
+
+        return ('Token revoked. The storage provider may still accept tokens that were already issued; '
+                'to remove access completely, also de-authorize the application on the storage providers website.')
 
     except:
         logging.exception('handler error')
@@ -896,11 +1038,14 @@ def revoked_do_revoke():
 def cleanup():
     """Cron activated page that expires old items from the database"""
 
+    if not is_cron_request():
+        return 'Forbidden', 403
+
     n_fetch = 0
     n_state = 0
     n_year = 0
 
-    # Delete all expired fetch tokens
+    # Delete fetch tokens left over from before the /fetch endpoint was removed
     for n in dbmodel.FetchToken.query(dbmodel.FetchToken.expires < datetime.datetime.now(datetime.timezone.utc)):
         n_fetch += 1
         n.key.delete()
@@ -926,7 +1071,7 @@ def export():
     for use by the backend handlers
     """
     try:
-        if len(settings.API_KEY) < 10 or request.headers['X-APIKey'] != settings.API_KEY:
+        if len(settings.API_KEY) < 10 or not constant_time_equals(request.headers.get('X-APIKey'), settings.API_KEY):
 
             if len(settings.API_KEY) < 10:
                 logging.info('No api key loaded')
@@ -936,7 +1081,7 @@ def export():
             response.status_code = 403
             return response
 
-        authid = request.headers['X-AuthID']
+        authid = request.headers.get('X-AuthID')
 
         if authid is None or authid == '':
             response = jsonify({'error': 'No authid in query'})
@@ -1004,13 +1149,13 @@ def import_handler():
     for use by the backend handlers
     """
     try:
-        if len(settings.API_KEY) < 10 or request.headers['X-APIKey'] != settings.API_KEY:
+        if len(settings.API_KEY) < 10 or not constant_time_equals(request.headers.get('X-APIKey'), settings.API_KEY):
             response = jsonify({'error': 'Invalid API key'})
             response.headers['X-Reason'] = 'Invalid API key'
             response.status_code = 403
             return response
 
-        authid = request.headers['X-AuthID']
+        authid = request.headers.get('X-AuthID')
 
         if authid is None or authid == '':
             response = jsonify({'error': 'No authid in query'})
@@ -1099,10 +1244,14 @@ def check_alive():
     for use by the backend handlers
     """
 
-    if settings.WORKER_URLS is None:
-        return
+    if not is_cron_request():
+        return 'Forbidden', 403
 
-    data = '%030x' % random.randrange(16 ** 32)
+    if not settings.WORKER_URLS:
+        memcache.delete('worker-urls')
+        return 'No workers configured'
+
+    data = new_random_id()
 
     validhosts = []
 
@@ -1125,7 +1274,9 @@ def check_alive():
 
     logging.info('Valid hosts are: %s', validhosts)
 
-    memcache.add(key='worker-urls', value=validhosts, time=60 * 60)
+    memcache.set(key='worker-urls', value=validhosts, time=60 * 60)
+
+    return f'Alive check done, {len(validhosts)} of {len(settings.WORKER_URLS)} workers responded.'
 
 if __name__ == '__main__':
     app.run(debug=settings.TESTING)

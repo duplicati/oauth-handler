@@ -1,22 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{longappname}}</title>
-
-    <link rel="stylesheet" href="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/css/bootstrap.min.css">
-    <link rel="stylesheet" href="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/css/bootstrap-theme.min.css">
-
-    <script src="//ajax.googleapis.com/ajax/libs/jquery/1.11.1/jquery.min.js"></script>
-    <script src="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/js/bootstrap.min.js"></script>
-
-    <!-- HTML5 Shim and Respond.js IE8 support of HTML5 elements and media queries -->
-    <!--[if lt IE 9]>
-      <script src="//oss.maxcdn.com/html5shiv/3.7.2/html5shiv.min.js"></script>
-      <script src="//oss.maxcdn.com/respond/1.4.2/respond.min.js"></script>
-    <![endif]-->
+{% include '_head.html' %}
     <style type="text/css">
       .btn-lg { margin: 10px; min-width: 300px; }
       .btn-lg > .btn-text { display: inline-block; padding: 10px; }
@@ -24,47 +9,17 @@
     </style>
   </head>
   <body>
-    <script type="text/javascript">
-      $(document).ready(function() {
-
-        var data = [
-        {% for item in providers %}
-          {
-            'display': '{{item.display}}',
-            'id': '{{item.id}}'
-          },
-        {% endfor %}
-
-          null /*dummy*/
-        ];
-
-        for (var n in data)
-        {
-          if (n == null || data[n] == null)
-            continue;
-
-          var d = data[n];
-          if (d.id == '{{redir}}') {
-            window.location.href = $('#start-btn-' + d.id).attr('href');
-            $('#normal-login').hide();
-            $('#fast-login').show();
-            $('#fast-login-text').text('Redirecting to ' + d.display + ' for login ...');
-          }
-        }
-
-      });
-    </script>
-
     <div class="well well-lg">
     <div class="jumbotron">
       <h1>{{longappname}}</h1>
+
       <div id="normal-login">
 
-        {% if providers.length != 1 %}
+        {% if providers|length != 1 %}
         <p>This service is intended for {{appname}} users that want to use one of the following OAuth enabled providers:</p>
         <ul>
         {% for item in providers %}
-          <li><a href="{{item.servicelink}}" target="_blank">{{item.display}}</a></li>
+          <li><a href="{{item.servicelink}}" target="_blank" rel="noopener noreferrer">{{item.display}}</a></li>
         {% endfor %}
         </ul>
         <p> Click the button for the provider you wish to log in with:</p>
@@ -86,9 +41,6 @@
 
         <p style="font-size: small"><a href="/revoke">Click here if you need to revoke a previously established authid</a></p>
         <p style="font-size: small">By using this service, you accept the <a href="/privacy-policy.txt">privacy policy</a></p>
-      </div>
-      <div id="fast-login" style="display: none">
-        <p id="fast-login-text"></p>
       </div>
     </div>
     </div>

@@ -11,7 +11,7 @@ class AuthToken(ndb.Model):
 
 
 class FetchToken(ndb.Model):
-    """Representation of a stored fetch token"""
+    """Legacy fetch token, only kept so the cleanup job can remove the remaining ones"""
     authid = ndb.StringProperty(required=False)
     token = ndb.StringProperty(required=True)
     expires = ndb.DateTimeProperty(required=True, tzinfo=datetime.timezone.utc)
@@ -22,29 +22,12 @@ class StateToken(ndb.Model):
     """Representation of a stored state token"""
     service = ndb.StringProperty(required=True)
     expires = ndb.DateTimeProperty(required=True, tzinfo=datetime.timezone.utc)
+    # Not used anymore, kept so existing entries can be loaded
     fetchtoken = ndb.StringProperty(required=False)
     version = ndb.IntegerProperty(required=False)
-
-
-@ndb.transactional(xg=True)
-def create_fetch_token(fetchtoken):
-    # A fetch token stays active for 30 minutes
-    if fetchtoken is not None and fetchtoken != '':
-        e = FetchToken.get_by_id(fetchtoken)
-        if e is None:
-            FetchToken(id=fetchtoken, token=fetchtoken, fetched=False,
-                       expires=datetime.datetime.utcnow() + datetime.timedelta(minutes=5)).put()
-
-
-@ndb.transactional(xg=True)
-def update_fetch_token(fetchtoken, authid):
-    if fetchtoken is not None and fetchtoken != '':
-        e = FetchToken.get_by_id(fetchtoken)
-        if e is not None:
-            e.expires = datetime.datetime.utcnow() + datetime.timedelta(seconds=30)
-            e.authid = authid
-            e.fetched = False
-            e.put()
+    opener = ndb.StringProperty(required=False, indexed=False)
+    # Random value that is only given to the browser that started the login
+    browser_nonce = ndb.StringProperty(required=False, indexed=False)
 
 
 @ndb.transactional()
@@ -59,7 +42,7 @@ def insert_new_authtoken(keyid, user_id, blob, expires, service):
 
 
 @ndb.transactional(xg=True)
-def insert_new_statetoken(token, service, fetchtoken, version):
+def insert_new_statetoken(token, service, version, opener=None, browser_nonce=None, lifetime_seconds=5 * 60):
     entry = StateToken.get_by_id(token)
     if entry is None:
         tokenversion = None
@@ -71,9 +54,10 @@ def insert_new_statetoken(token, service, fetchtoken, version):
         entry = StateToken(
             id=token,
             service=service,
-            fetchtoken=fetchtoken,
-            expires=datetime.datetime.utcnow() + datetime.timedelta(minutes=5),
-            version=tokenversion)
+            expires=datetime.datetime.utcnow() + datetime.timedelta(seconds=lifetime_seconds),
+            version=tokenversion,
+            opener=opener,
+            browser_nonce=browser_nonce)
 
         entry.put()
         return entry

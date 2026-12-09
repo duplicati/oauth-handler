@@ -1,73 +1,54 @@
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <meta charset="utf-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{longappname}}</title>
-
-    <link rel="stylesheet" href="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/css/bootstrap.min.css">
-    <link rel="stylesheet" href="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/css/bootstrap-theme.min.css">
-
-    <script src="//ajax.googleapis.com/ajax/libs/jquery/1.11.1/jquery.min.js"></script>
-    <script src="//maxcdn.bootstrapcdn.com/bootstrap/3.2.0/js/bootstrap.min.js"></script>
-
-    <!-- HTML5 Shim and Respond.js IE8 support of HTML5 elements and media queries -->
-    <!--[if lt IE 9]>
-      <script src="//oss.maxcdn.com/html5shiv/3.7.2/html5shiv.min.js"></script>
-      <script src="//oss.maxcdn.com/respond/1.4.2/respond.min.js"></script>
-    <![endif]-->
+{% include '_head.html' %}
   </head>
-  <body>
-    <script type="text/javascript">
-      $(document).ready(function() {
-        var showDeauth = '{{showdeauthlink}}';
-        if (showDeauth == 'true')
-          $('#deauth-gdrive').show();
-
-        var countDown = 30;
-        var v = $('#auth-token').text();
-
-        if (v == null || v == '' || v == 'None')
-          return;
-
-        var recheck = function() {
-          countDown--;
-          if (countDown > 0) {
-            $.ajax({
-              url: '/token-state',
-              dataType: 'json',
-              data: {'token': v}
-            })
-            .done(function(data) {
-              if (data.success) {
-                $('#auto-id').show();
-              } else {
-                setTimeout(recheck, 1000);
-              }
-            })
-            .fail(function() {
-              setTimeout(recheck, 1000);
-            });
-          }
-        };
-
-        setTimeout(recheck, 3000);
-      });
-        
-      if (window.opener && !window.opener.closed) {
-        window.opener.postMessage('authid:{{authid}}', '*');
-      }
-    </script>
-
+  <body data-opener-origin="{{opener or ''}}">
     <div class="jumbotron">
       <h1>{{appname}} for {{service}}</h1>
       <p>Use these credentials for {{appname}}:</p>
-      
+
       <p><pre id="user-id">{{authid}}</pre></p>
-      <p id="auto-id" style="display: none">The AuthID has been fetched, you can close this window now.</p>
-      <p id="auth-token" style="display: none">{{fetchtoken}}</p>
-      <p id="deauth-gdrive" style="display: none">Visit your <a href="{{deauthlink}}">App Permissions</a> page to de-authorize {{appname}}</p>
+      <p id="auth-token" hidden>{{authid}}</p>
+
+      <div id="send-confirm" hidden>
+        <p>The application at <strong id="send-origin"></strong> is waiting to receive this AuthID.</p>
+        <p style="font-size: small">Only continue if you started this login from your own {{appname}} at that address.
+          Whoever receives the AuthID gets access to your {{service}} account.</p>
+        <button id="send-button" class="btn btn-primary btn-lg" type="button">Send AuthID to the application</button>
+      </div>
+      <p id="send-done" hidden>The AuthID has been sent to <strong id="sent-origin"></strong>, you can close this window now.</p>
+      {% if showdeauthlink == 'true' %}
+      <p id="deauth-gdrive">Visit your <a href="{{deauthlink}}">App Permissions</a> page to de-authorize {{appname}}</p>
+      {% endif %}
     </div>
+
+    <script type="text/javascript" nonce="{{csp_nonce}}">
+      // Reports the AuthID to the window that opened the login.
+      // The AuthID is only sent to the origin that opened the login, which the browser enforces,
+      // and only after the user has confirmed that origin.
+      (function () {
+        var authId = document.getElementById('auth-token').textContent;
+        var origin = document.body.getAttribute('data-opener-origin');
+
+        // Without a known origin, the AuthID can only be copied from this page
+        if (!origin || !window.opener || window.opener.closed)
+          return;
+
+        var confirmBox = document.getElementById('send-confirm');
+        var send = function () {
+          if (window.opener && !window.opener.closed)
+            window.opener.postMessage('authid:' + authId, origin);
+
+          confirmBox.hidden = true;
+          document.getElementById('sent-origin').textContent = origin;
+          document.getElementById('send-done').hidden = false;
+        };
+
+        document.getElementById('send-origin').textContent = origin;
+        document.getElementById('send-button').addEventListener('click', send);
+        confirmBox.hidden = false;
+      })();
+    </script>
   </body>
 </html>

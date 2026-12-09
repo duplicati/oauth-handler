@@ -11,24 +11,36 @@ automatic_scaling:
 
 handlers:
   - url: /favicon\.ico
+    secure: always
+    redirect_http_response_code: 301
     static_files: favicon.ico
     upload: favicon\.ico
 
   - url: /google-btn\.png
+    secure: always
+    redirect_http_response_code: 301
     static_files: google-btn.png
     upload: google-btn\.png
 
   - url: /privacy-policy\.txt
+    secure: always
+    redirect_http_response_code: 301
     static_files: privacy-policy.txt
     upload: privacy-policy\.txt
 
   - url: /cleanup
+    secure: always
+    redirect_http_response_code: 301
     script: main.app
     login: admin
 
   - url: /checkalive
+    secure: always
+    redirect_http_response_code: 301
     script: main.app
     login: admin
 
   - url: /.*
+    secure: always
+    redirect_http_response_code: 301
     script: main.app

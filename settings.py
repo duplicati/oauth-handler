@@ -284,6 +284,8 @@ SERVICES = [
         'type': 'msgraph',
         'id': 'onedrivev2',
         'scope': 'offline_access Files.ReadWrite',
+        # Always show the account picker, so a login never completes without user interaction
+        'extraurl': 'prompt=select_account',
         'servicelink': 'https://onedrive.live.com'
     },
     {
@@ -291,6 +293,8 @@ SERVICES = [
         'type': 'msgraph',
         'id': 'sharepoint',
         'scope': 'offline_access Files.ReadWrite.All',
+        # Always show the account picker, so a login never completes without user interaction
+        'extraurl': 'prompt=select_account',
         'servicelink': 'https://products.office.com/en-us/sharepoint'
     },
     {
@@ -298,6 +302,8 @@ SERVICES = [
         'type': 'msgraph',
         'id': 'msgroup',
         'scope': 'offline_access Files.ReadWrite.All Group.Read.All',
+        # Always show the account picker, so a login never completes without user interaction
+        'extraurl': 'prompt=select_account',
         'servicelink': 'https://support.office.com/en-us/article/Learn-about-Office-365-groups-b565caa1-5c40-40ef-9915-60fdb2d97fa2'
     },
     {
@@ -328,7 +334,7 @@ SERVICES = [
         'type': 'dropbox',
         'id': 'dropbox',
         'scope': 'files.content.write files.content.read files.metadata.read files.metadata.write',
-        'extraurl': 'token_access_type=offline',
+        'extraurl': 'token_access_type=offline&force_reapprove=true',
         'servicelink': 'https://dropbox.com'
     },
     {

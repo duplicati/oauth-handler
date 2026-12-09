@@ -21,3 +21,11 @@ __pycache__/
 venv/
 # Ignore the mypy cache
 .mypy_cache/
+# Local tooling and files that are not needed at runtime
+.vscode/
+.claude/
+.DS_Store
+debug.sh
+deploy.sh
+config-template.py
+README.md

@@ -1,4 +1,4 @@
-import random
+import secrets
 
 char_set = list(enumerate([
     'abcdefghijklmnopqrstuvwxyz', # Lowercase
@@ -14,12 +14,12 @@ def generate_pass(length=21):
     prev = -1
 
     while len(password) < length:
-        i, a_char_set = random.choice(char_set)
+        i, a_char_set = secrets.choice(char_set)
         if i == prev:
             continue
         else:
             prev = i
-            a_char = random.choice(a_char_set)
+            a_char = secrets.choice(a_char_set)
             password.append(a_char)
 
     return ''.join(password)
